@@ -16,6 +16,7 @@
 
 typedef struct {
     ngx_int_t                  index;
+    ngx_uint_t                 slot;
     ngx_http_complex_value_t   value;
     ngx_http_set_variable_pt   set_handler;
 #if (NGX_EXPR)
@@ -29,6 +30,7 @@ typedef struct {
 
 typedef struct {
     ngx_array_t               *vars;
+    ngx_uint_t                 slots;
 } ngx_http_proxy_set_loc_conf_t;
 
 
@@ -64,14 +66,14 @@ static ngx_command_t  ngx_http_proxy_set_commands[] = {
 
 
 static ngx_http_module_t  ngx_http_proxy_set_module_ctx = {
-    NULL,                                     /* preconfiguration */
+    NULL,                                 /* preconfiguration */
     ngx_http_proxy_set_init,              /* postconfiguration */
 
-    NULL,                                     /* create main conf */
-    NULL,                                     /* init main conf */
+    NULL,                                 /* create main conf */
+    NULL,                                 /* init main conf */
 
-    NULL,                                     /* create srv conf */
-    NULL,                                     /* merge srv conf */
+    NULL,                                 /* create srv conf */
+    NULL,                                 /* merge srv conf */
 
     ngx_http_proxy_set_create_loc_conf,   /* create loc conf */
     ngx_http_proxy_set_merge_loc_conf     /* merge loc conf */
@@ -82,14 +84,14 @@ ngx_module_t  ngx_http_proxy_set_module = {
     NGX_MODULE_V1,
     &ngx_http_proxy_set_module_ctx,       /* module context */
     ngx_http_proxy_set_commands,          /* module directives */
-    NGX_HTTP_MODULE,                          /* module type */
-    NULL,                                     /* init master */
-    NULL,                                     /* init module */
-    NULL,                                     /* init process */
-    NULL,                                     /* init thread */
-    NULL,                                     /* exit thread */
-    NULL,                                     /* exit process */
-    NULL,                                     /* exit master */
+    NGX_HTTP_MODULE,                      /* module type */
+    NULL,                                 /* init master */
+    NULL,                                 /* init module */
+    NULL,                                 /* init process */
+    NULL,                                 /* init thread */
+    NULL,                                 /* exit thread */
+    NULL,                                 /* exit process */
+    NULL,                                 /* exit master */
     NGX_MODULE_V1_PADDING
 };
 
@@ -98,15 +100,13 @@ static ngx_int_t
 ngx_http_proxy_set_filter(ngx_http_request_t *r,
     ngx_http_proxy_filter_ctx_t *ctx)
 {
-    ngx_str_t                            val;
-    ngx_array_t                          selected;
-    ngx_int_t                           *index;
-    ngx_uint_t                           i;
-    ngx_http_variable_t                 *v;
-    ngx_http_variable_value_t           *vv;
+    ngx_str_t                             val;
+    ngx_http_variable_t                  *v;
+    ngx_http_variable_value_t            *vv;
     ngx_http_proxy_set_loc_conf_t        *plcf;
     ngx_http_proxy_set_variable_t        *pv, *last;
-    ngx_http_core_main_conf_t           *cmcf;
+    ngx_http_core_main_conf_t            *cmcf;
+    u_char                               *selected, local[32];
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "proxy set filter");
@@ -121,27 +121,25 @@ ngx_http_proxy_set_filter(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
-    if (ngx_array_init(&selected, r->pool, 1, sizeof(ngx_int_t)) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
     cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
     v = cmcf->variables.elts;
 
     pv = plcf->vars->elts;
     last = pv + plcf->vars->nelts;
 
-    while (pv < last) {
+    selected = local;
+    if (plcf->slots <= sizeof(local)) {
+        ngx_memzero(local, plcf->slots);
 
-        index = selected.elts;
-
-        for (i = 0; i < selected.nelts; i++) {
-            if (index[i] == pv->index) {
-                break;
-            }
+    } else {
+        selected = ngx_pcalloc(r->pool, plcf->slots);
+        if (selected == NULL) {
+            return NGX_ERROR;
         }
+    }
 
-        if (i < selected.nelts) {
+    while (pv < last) {
+        if (pv->slot != NGX_CONF_UNSET_UINT && selected[pv->slot]) {
             pv++;
             continue;
         }
@@ -184,12 +182,9 @@ ngx_http_proxy_set_filter(ngx_http_request_t *r,
             return NGX_ERROR;
         }
 
-        index = ngx_array_push(&selected);
-        if (index == NULL) {
-            return NGX_ERROR;
+        if (pv->slot != NGX_CONF_UNSET_UINT) {
+            selected[pv->slot] = 1;
         }
-
-        *index = pv->index;
 
         vv->valid = 1;
         vv->not_found = 0;
@@ -209,6 +204,29 @@ ngx_http_proxy_set_filter(ngx_http_request_t *r,
     }
 
     return NGX_DECLINED;
+}
+
+
+static void
+ngx_http_proxy_set_index(ngx_http_proxy_set_loc_conf_t *conf,
+    ngx_http_proxy_set_variable_t *var)
+{
+    ngx_http_proxy_set_variable_t  *v;
+
+    var->slot = NGX_CONF_UNSET_UINT;
+
+    for (v = conf->vars->elts; v < var; v++) {
+        if (v->index != var->index) {
+            continue;
+        }
+
+        if (v->slot == NGX_CONF_UNSET_UINT) {
+            v->slot = conf->slots++;
+        }
+
+        var->slot = v->slot;
+        return;
+    }
 }
 
 
@@ -269,6 +287,7 @@ ngx_http_proxy_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     pv->set_handler = v->set_handler;
+    ngx_http_proxy_set_index(plcf, pv);
 
     ngx_memzero(&ccv, sizeof(ngx_http_compile_complex_value_t));
 
@@ -361,12 +380,13 @@ ngx_http_proxy_set_merge_loc_conf(ngx_conf_t *cf,
     ngx_http_proxy_set_loc_conf_t  *prev = parent;
     ngx_http_proxy_set_loc_conf_t  *conf = child;
 
-    ngx_http_proxy_set_variable_t  *pvars, *cvars, *nvar;
+    ngx_http_proxy_set_variable_t      *pvars, *cvars, *nvar;
     ngx_uint_t                          i, j, found;
     ngx_uint_t                          cvars_nelts;
 
     if (conf->vars == NGX_CONF_UNSET_PTR) {
         conf->vars = (prev->vars == NGX_CONF_UNSET_PTR) ? NULL : prev->vars;
+        conf->slots = prev->slots;
 
     } else if (prev->vars != NGX_CONF_UNSET_PTR && prev->vars != NULL) {
 
@@ -402,6 +422,7 @@ ngx_http_proxy_set_merge_loc_conf(ngx_conf_t *cf,
                 }
 
                 *nvar = pvars[i];
+                ngx_http_proxy_set_index(conf, nvar);
             }
         }
     }
@@ -413,8 +434,8 @@ ngx_http_proxy_set_merge_loc_conf(ngx_conf_t *cf,
 static ngx_int_t
 ngx_http_proxy_set_init(ngx_conf_t *cf)
 {
-    ngx_http_proxy_filter_pt          *h;
-    ngx_http_proxy_filter_main_conf_t *pmcf;
+    ngx_http_proxy_filter_pt           *h;
+    ngx_http_proxy_filter_main_conf_t  *pmcf;
 
     pmcf = ngx_http_conf_get_module_main_conf(cf,
                                               ngx_http_proxy_filter_module);
